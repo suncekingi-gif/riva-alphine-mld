@@ -13,10 +13,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup QEMU and tools
+      - name: Set up QEMU for ARM64
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support curl jq e2fsprogs
+          sudo apt-get install -y --no-install-recommends curl jq e2fsprogs
 
       - name: Download original rootfs and LocalSend ARM64
         run: |
@@ -27,4 +32,183 @@ jobs:
 
           LS_TAG=$(curl -fsSLI -o /dev/null -w '\%{url_effective}' https://github.com/localsend/localsend/releases/latest \vert{} awk -F'/' '{print$NF}')
           LS_VER="${LS_TAG#v}"
-          LS_URL="
+          LS_URL="https://github.com/localsend/localsend/releases/download/${LS_TAG}/LocalSend-${LS_VER}-linux-arm64.tar.gz"
+          curl -fL "$LS_URL" -o work/localsend.tar.gz
+          tar -xzf work/localsend.tar.gz -C work/localsend
+
+      - name: Clean leftover caches and build artifacts
+        run: |
+          sudo rm -rf work/rootfs/mnt/pmbootstrap/ccache \
+                      work/rootfs/mnt/pmbootstrap/rust \
+                      work/rootfs/var/cache/fontconfig/* \
+                      work/rootfs/var/cache/swcatalog/* \
+                      work/rootfs/var/cache/apk/*
+
+      - name: Install LocalSend files and desktop entry into rootfs
+        run: |
+          sudo mkdir -p work/rootfs/opt/localsend work/rootfs/usr/local/bin work/rootfs/usr/share/applications
+          sudo cp -a work/localsend/. work/rootfs/opt/localsend/
+          BIN_REL=$(cd work/rootfs && find opt/localsend -maxdepth 2 -type f -executable -name "*localsend*" | head -n 1)
+          sudo ln -sf "/$BIN_REL" work/rootfs/usr/local/bin/localsend
+          sudo tee work/rootfs/usr/share/applications/localsend.desktop > /dev/null <<EOF
+[Desktop Entry]
+Name=LocalSend
+Exec=/$BIN_REL
+Icon=/opt/localsend/data/flutter_assets/assets/img/logo-512.png
+Type=Application
+Categories=Network;FileTransfer;
+EOF
+
+      - name: Customize rootfs inside ARM64 chroot
+        run: |
+          ROOTFS="work/rootfs"
+          for d in dev dev/pts proc sys; do
+            sudo mount --bind "/$d" "$ROOTFS/$d"
+          done
+          sudo cp -f /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+
+          sudo chroot "$ROOTFS" /bin/sh -eux <<'EOF'
+          apk update
+
+          REMOVE_PKGS="
+            postmarketos-ui-phosh
+            phosh
+            phoc
+            phosh-mobile-settings
+            phosh-tour
+            gnome-initial-setup
+            flatpak
+            cups
+            fprintd
+            calls
+            chatty
+            decibels
+            g4music
+            gnome-calculator
+            gnome-calendar
+            gnome-clocks
+            gnome-console
+            gnome-contacts
+            gnome-maps
+            gnome-text-editor
+            gnome-user-share
+            gnome-weather
+            gvfs-full
+            loupe
+            nautilus
+            papers
+            rygel
+            showtime
+            snapshot
+            tuned-ppd
+            vvmdplayer
+          "
+
+          for p in $REMOVE_PKGS; do
+            if apk info -e "$p" >/dev/null 2>&1; then
+              apk del "$p" || true
+            fi
+          done
+
+          apk add --no-cache \
+            xorg-server \
+            xf86-video-fbdev \
+            xf86-input-libinput \
+            xfce4 \
+            xfce4-terminal \
+            lightdm \
+            lightdm-gtk-greeter \
+            onboard \
+            blueman \
+            bluez \
+            pcmanfm \
+            xarchiver \
+            p7zip \
+            unzip \
+            audacious \
+            mpv \
+            waydroid \
+            lxc \
+            gcompat \
+            gtk+3.0 \
+            libayatana-appindicator \
+            nano \
+            htop \
+            curl \
+            ca-certificates || true
+
+          USERNAME="user"
+          USERPASS="147147"
+
+          if ! id "$USERNAME" >/dev/null 2>&1; then
+            adduser -D -s /bin/sh "$USERNAME"
+          fi
+          echo "${USERNAME}:${USERPASS}" | chpasswd
+          echo "root:${USERPASS}" | chpasswd
+
+          for grp in wheel video audio input plugdev netdev dialout; do
+            if grep -q "^${grp}:" /etc/group; then
+              addgroup "$USERNAME" "$grp" 2>/dev/null || true
+            fi
+          done
+
+          mkdir -p /etc/sudoers.d
+          echo "${USERNAME} ALL=(ALL) ALL" > /etc/sudoers.d/99-${USERNAME}
+          chmod 0440 /etc/sudoers.d/99-${USERNAME}
+
+          mkdir -p /etc/lightdm/lightdm.conf.d
+          cat <<LDM > /etc/lightdm/lightdm.conf.d/50-autologin.conf
+[Seat:*]
+autologin-user=${USERNAME}
+autologin-user-timeout=0
+user-session=xfce
+LDM
+
+          mkdir -p /home/${USERNAME}/.config/autostart
+          cat <<'AUTO_EOF' > /home/${USERNAME}/.config/autostart/onboard.desktop
+[Desktop Entry]
+Type=Application
+Name=Onboard Virtual Keyboard
+Exec=onboard
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true
+AUTO_EOF
+          chown -R ${USERNAME}:${USERNAME} /home/${USERNAME}
+
+          if command -v rc-update >/dev/null 2>&1; then
+            rc-update add lightdm default || true
+            rc-update add bluetooth default || true
+            rc-update del greetd default 2>/dev/null || true
+            rc-update del tinydm default 2>/dev/null || true
+          elif command -v systemctl >/dev/null 2>&1; then
+            systemctl enable lightdm || true
+            systemctl enable bluetooth || true
+          fi
+
+          cat <<'TOUCH_EOF' > /usr/local/bin/disable-ghost-touch.sh
+#!/bin/sh
+if [ -e /sys/bus/i2c/drivers/edt_ft5x06/1-0038 ]; then
+  echo "1-0038" > /sys/bus/i2c/drivers/edt_ft5x06/unbind 2>/dev/null || true
+fi
+TOUCH_EOF
+          chmod +x /usr/local/bin/disable-ghost-touch.sh
+
+          if [ -d /etc/local.d ]; then
+            cp /usr/local/bin/disable-ghost-touch.sh /etc/local.d/disable-ghost-touch.start
+            chmod +x /etc/local.d/disable-ghost-touch.start
+            rc-update add local default 2>/dev/null || true
+          fi
+          if [ -d /etc/systemd/system ]; then
+            cat <<'SYS_EOF' > /etc/systemd/system/disable-ghost-touch.service
+[Unit]
+Description=Disable faulty touchscreen driver on riva
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/disable-ghost-touch.sh
+
+[Install]
+WantedBy=multi-user.target
+SYS_EOF
+            systemctl enable disable-ghost

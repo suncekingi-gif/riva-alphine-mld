@@ -1,0 +1,30 @@
+name: Build Modified Nura Alpine Rootfs (XFCE4 + Onboard)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup QEMU and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support curl jq e2fsprogs
+
+      - name: Download original rootfs and LocalSend ARM64
+        run: |
+          mkdir -p work/rootfs out work/localsend
+          curl -fL "https://github.com/suncekingi-gif/Pmos/releases/download/riva-final/pmos-alpine-rootfs.tar.gz" \
+            -o work/pmos-alpine-rootfs.tar.gz
+          sudo tar -xzpf work/pmos-alpine-rootfs.tar.gz -C work/rootfs
+
+          LS_TAG=$(curl -fsSLI -o /dev/null -w '\%{url_effective}' https://github.com/localsend/localsend/releases/latest \vert{} awk -F'/' '{print$NF}')
+          LS_VER="${LS_TAG#v}"
+          LS_URL="
